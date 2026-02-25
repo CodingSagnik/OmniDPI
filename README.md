@@ -1,7 +1,6 @@
-# DPI Engine - Deep Packet Inspection System
+# DPI Engine - Deep Packet Inspection System (Java)
 
-
-This document explains **everything** about this project - from basic networking concepts to the complete code architecture. After reading this, you should understand exactly how packets flow through the system without needing to read the code.
+A **Deep Packet Inspection (DPI)** engine that reads network traffic from `.pcap` files, classifies flows by application (YouTube, Netflix, Facebook, etc.) using TLS SNI / HTTP Host / DNS extraction, applies blocking rules, and writes a filtered output `.pcap`. Built entirely in **Java 17** with no external dependencies.
 
 ---
 
@@ -10,1044 +9,745 @@ This document explains **everything** about this project - from basic networking
 1. [What is DPI?](#1-what-is-dpi)
 2. [Networking Background](#2-networking-background)
 3. [Project Overview](#3-project-overview)
-4. [File Structure](#4-file-structure)
-5. [The Journey of a Packet (Simple Version)](#5-the-journey-of-a-packet-simple-version)
-6. [The Journey of a Packet (Multi-threaded Version)](#6-the-journey-of-a-packet-multi-threaded-version)
-7. [Deep Dive: Each Component](#7-deep-dive-each-component)
-8. [How SNI Extraction Works](#8-how-sni-extraction-works)
-9. [How Blocking Works](#9-how-blocking-works)
-10. [Building and Running](#10-building-and-running)
-11. [Understanding the Output](#11-understanding-the-output)
+4. [New Features (v2.0)](#4-new-features-v20)
+5. [File Structure](#5-file-structure)
+6. [The Journey of a Packet](#6-the-journey-of-a-packet)
+7. [Multi-threaded Pipeline](#7-multi-threaded-pipeline)
+8. [Deep Dive: Each Component](#8-deep-dive-each-component)
+9. [How SNI Extraction Works](#9-how-sni-extraction-works)
+10. [How Blocking Works](#10-how-blocking-works)
+11. [Building and Running](#11-building-and-running)
+12. [Understanding the Output](#12-understanding-the-output)
+13. [Testing with PCAP Files](#13-testing-with-pcap-files)
 
 ---
 
 ## 1. What is DPI?
 
-**Deep Packet Inspection (DPI)** is a technology used to examine the contents of network packets as they pass through a checkpoint. Unlike simple firewalls that only look at packet headers (source/destination IP), DPI looks *inside* the packet payload.
+**Deep Packet Inspection (DPI)** examines the contents of network packets as they pass through a checkpoint. Unlike simple firewalls that only look at packet headers, DPI looks _inside_ payload bytes.
 
-### Real-World Uses:
-- **ISPs**: Throttle or block certain applications (e.g., BitTorrent)
-- **Enterprises**: Block social media on office networks
-- **Parental Controls**: Block inappropriate websites
-- **Security**: Detect malware or intrusion attempts
+### Real-World Uses
 
-### What Our DPI Engine Does:
+- **ISPs** — Throttle or block certain applications (e.g., BitTorrent)
+- **Enterprises** — Block social media on office networks
+- **Parental Controls** — Block inappropriate websites
+- **Security** — Detect malware or intrusion attempts
+
+### What This Engine Does
+
 ```
 User Traffic (PCAP) → [DPI Engine] → Filtered Traffic (PCAP)
                            ↓
-                    - Identifies apps (YouTube, Facebook, etc.)
-                    - Blocks based on rules
-                    - Generates reports
+                     - Reads every packet (IPv4 + IPv6)
+                     - Identifies the app (YouTube, Facebook, etc.)
+                     - Detects TLS fingerprint (JA3) and ECH
+                     - Blocks based on rules (IP/CIDR / app / domain / port)
+                     - Tracks bandwidth per application
+                     - Exports flow timelines (CSV / JSON)
+                     - Generates a full classification report
 ```
 
 ---
 
 ## 2. Networking Background
 
-### The Network Stack (Layers)
-
-When you visit a website, data travels through multiple "layers":
+### The Network Stack
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│ Layer 7: Application    │ HTTP, TLS, DNS               │
-├─────────────────────────────────────────────────────────┤
-│ Layer 4: Transport      │ TCP (reliable), UDP (fast)   │
-├─────────────────────────────────────────────────────────┤
-│ Layer 3: Network        │ IP addresses (routing)       │
-├─────────────────────────────────────────────────────────┤
-│ Layer 2: Data Link      │ MAC addresses (local network)│
-└─────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────┐
+│ Layer 7: Application    │ HTTP, TLS, DNS             │
+├──────────────────────────────────────────────────────┤
+│ Layer 4: Transport      │ TCP (reliable), UDP (fast) │
+├──────────────────────────────────────────────────────┤
+│ Layer 3: Network        │ IPv4 + IPv6 (routing)      │
+├──────────────────────────────────────────────────────┤
+│ Layer 2: Data Link      │ MAC addresses (local LAN)  │
+└──────────────────────────────────────────────────────┘
 ```
 
 ### A Packet's Structure
 
-Every network packet is like a **Russian nesting doll** - headers wrapped inside headers:
+Every network packet is like a **Russian nesting doll** — headers wrapped inside headers:
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│ Ethernet Header (14 bytes)                                       │
-│ ┌──────────────────────────────────────────────────────────────┐ │
-│ │ IP Header (20 bytes)                                         │ │
-│ │ ┌──────────────────────────────────────────────────────────┐ │ │
-│ │ │ TCP Header (20 bytes)                                    │ │ │
-│ │ │ ┌──────────────────────────────────────────────────────┐ │ │ │
-│ │ │ │ Payload (Application Data)                           │ │ │ │
-│ │ │ │ e.g., TLS Client Hello with SNI                      │ │ │ │
-│ │ │ └──────────────────────────────────────────────────────┘ │ │ │
-│ │ └──────────────────────────────────────────────────────────┘ │ │
-│ └──────────────────────────────────────────────────────────────┘ │
-└──────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│ Ethernet Header (14 bytes)                               │
+│ ┌────────────────────────────────────────────────────┐   │
+│ │ IP Header (20 bytes IPv4 / 40 bytes IPv6)          │   │
+│ │ ┌──────────────────────────────────────────────┐   │   │
+│ │ │ TCP Header (20 bytes)                        │   │   │
+│ │ │ ┌──────────────────────────────────────────┐ │   │   │
+│ │ │ │ Payload — e.g. TLS Client Hello with SNI │ │   │   │
+│ │ │ └──────────────────────────────────────────┘ │   │   │
+│ │ └──────────────────────────────────────────────┘   │   │
+│ └────────────────────────────────────────────────────┘   │
+└──────────────────────────────────────────────────────────┘
 ```
 
 ### The Five-Tuple
 
-A **connection** (or "flow") is uniquely identified by 5 values:
+A **connection (flow)** is uniquely identified by 5 values:
 
-| Field | Example | Purpose |
-|-------|---------|---------|
-| Source IP | 192.168.1.100 | Who is sending |
-| Destination IP | 172.217.14.206 | Where it's going |
-| Source Port | 54321 | Sender's application identifier |
-| Destination Port | 443 | Service being accessed (443 = HTTPS) |
-| Protocol | TCP (6) | TCP or UDP |
+| Field            | Example           | Purpose               |
+| ---------------- | ----------------- | --------------------- |
+| Source IP        | `192.168.1.100`   | Who is sending        |
+| Destination IP   | `142.250.185.206` | Where it's going      |
+| Source Port      | `54321`           | Sender's socket       |
+| Destination Port | `443`             | Service (443 = HTTPS) |
+| Protocol         | `TCP (6)`         | TCP or UDP            |
 
-**Why is this important?** 
-- All packets with the same 5-tuple belong to the same connection
-- If we block one packet of a connection, we should block all of them
-- This is how we "track" conversations between computers
+All packets with the same five-tuple belong to the same connection. The engine tracks each connection in a flow table keyed by this tuple.
 
 ### What is SNI?
 
 **Server Name Indication (SNI)** is part of the TLS/HTTPS handshake. When you visit `https://www.youtube.com`:
 
-1. Your browser sends a "Client Hello" message
-2. This message includes the domain name in **plaintext** (not encrypted yet!)
-3. The server uses this to know which certificate to send
+1. Your browser sends a **Client Hello** message
+2. This message includes the domain name **in plaintext** (not encrypted yet!)
+3. The server uses it to know which certificate to send
 
 ```
 TLS Client Hello:
-├── Version: TLS 1.2
+├── Version: TLS 1.2 / 1.3
 ├── Random: [32 bytes]
-├── Cipher Suites: [list]
+├── Cipher Suites: [list]  ← used for JA3 fingerprinting
 └── Extensions:
-    └── SNI Extension:
-        └── Server Name: "www.youtube.com"  ← We extract THIS!
+    ├── SNI Extension:
+    │   └── Server Name: "www.youtube.com"  ← we extract THIS
+    └── ECH Extension (0xfe0d):             ← if present, SNI is encrypted
+        └── [encrypted inner ClientHello]
 ```
 
-**This is the key to DPI**: Even though HTTPS is encrypted, the domain name is visible in the first packet!
+**This is the key to DPI**: even though HTTPS is encrypted, the domain name is visible in the very first packet — unless ECH is used.
 
 ---
 
 ## 3. Project Overview
 
-### What This Project Does
+### Two Entry Points
 
-```
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│ Wireshark   │     │ DPI Engine  │     │ Output      │
-│ Capture     │ ──► │             │ ──► │ PCAP        │
-│ (input.pcap)│     │ - Parse     │     │ (filtered)  │
-└─────────────┘     │ - Classify  │     └─────────────┘
-                    │ - Block     │
-                    │ - Report    │
-                    └─────────────┘
-```
+| Class         | Use Case                                               |
+| ------------- | ------------------------------------------------------ |
+| `MainWorking` | Single-threaded DPI — simple, easy to follow           |
+| `MainDPI`     | Multi-threaded DPI — production-grade, high-throughput |
 
-### Two Versions
+### Detected Applications
 
-| Version | File | Use Case |
-|---------|------|----------|
-| Simple (Single-threaded) | `src/main_working.cpp` | Learning, small captures |
-| Multi-threaded | `src/dpi_mt.cpp` | Production, large captures |
+The engine recognises **23 application types** from TLS SNI / HTTP Host domains:
+
+`HTTP` · `HTTPS` · `DNS` · `QUIC` · `Encrypted SNI (ECH)` · `Google` · `YouTube` · `Facebook` · `Instagram` · `WhatsApp` · `Twitter/X` · `Netflix` · `Amazon` · `Microsoft` · `Apple` · `Telegram` · `TikTok` · `Spotify` · `Zoom` · `Discord` · `GitHub` · `Cloudflare`
 
 ---
 
-## 4. File Structure
+## 4. New Features (v2.0)
+
+### Feature 1 — TLS 1.3 / ECH Detection
+
+**Encrypted Client Hello (ECH)** is a modern TLS 1.3 privacy feature where the real SNI is encrypted inside the ClientHello. Chrome 117+ and Firefox 120+ send ECH to hide the destination domain from network observers.
+
+- **Detector**: `ECHDetector.java` scans for extension type `0xfe0d` in the ClientHello
+- **Classification**: ECH flows are classified as `ENCRYPTED_SNI` in reports
+- **AppType**: `AppType.ENCRYPTED_SNI` added
 
 ```
-packet_analyzer/
-├── include/                    # Header files (declarations)
-│   ├── pcap_reader.h          # PCAP file reading
-│   ├── packet_parser.h        # Network protocol parsing
-│   ├── sni_extractor.h        # TLS/HTTP inspection
-│   ├── types.h                # Data structures (FiveTuple, AppType, etc.)
-│   ├── rule_manager.h         # Blocking rules (multi-threaded version)
-│   ├── connection_tracker.h   # Flow tracking (multi-threaded version)
-│   ├── load_balancer.h        # LB thread (multi-threaded version)
-│   ├── fast_path.h            # FP thread (multi-threaded version)
-│   ├── thread_safe_queue.h    # Thread-safe queue
-│   └── dpi_engine.h           # Main orchestrator
-│
-├── src/                        # Implementation files
-│   ├── pcap_reader.cpp        # PCAP file handling
-│   ├── packet_parser.cpp      # Protocol parsing
-│   ├── sni_extractor.cpp      # SNI/Host extraction
-│   ├── types.cpp              # Helper functions
-│   ├── main_working.cpp       # ★ SIMPLE VERSION ★
-│   ├── dpi_mt.cpp             # ★ MULTI-THREADED VERSION ★
-│   └── [other files]          # Supporting code
-│
-├── generate_test_pcap.py      # Creates test data
-├── test_dpi.pcap              # Sample capture with various traffic
-└── README.md                  # This file!
+║ Encrypted SNI (ECH)   1   2.7%                        ║
 ```
+
+### Feature 2 — JA3 TLS Client Fingerprinting
+
+**JA3** identifies the client application from raw TLS handshake parameters (cipher suites, extension types, elliptic curves) — no SNI or payload content needed. The same browser always produces the same JA3 hash regardless of which server it connects to.
+
+- **Implementation**: `JA3Fingerprinter.java` — parses ClientHello, skips GREASE values, computes MD5
+- **Database**: `JA3Database.java` — 30+ known fingerprints (Chrome, Firefox, curl, Cobalt Strike, Trickbot, etc.)
+- **Alert**: `⚠ MALWARE JA3 detected` is printed immediately when a known-bad hash is seen
+- **Storage**: `ja3Hash` and `ja3Client` fields added to `Connection.java`
+- **Report**: JA3 FINGERPRINT SUMMARY section added to classification report
+
+```
+╠══════════════════════════════════════════════════════════════╣
+║                     JA3 FINGERPRINT SUMMARY                  ║
+╠══════════════════════════════════════════════════════════════╣
+║  e530b615b7b664ca520b0793078b734b Chrome (latest)           ║
+║  51c64c77e60f3980eea90869b68c58a8 curl                      ║
+╚══════════════════════════════════════════════════════════════╝
+```
+
+### Feature 3 — CIDR / Subnet-based IP Blocking
+
+Previously, `--block-ip` accepted only single IP addresses. Now it accepts full **CIDR subnet notation**:
+
+```bash
+--block-ip 192.168.1.0/24    # blocks entire /24 subnet
+--block-ip 10.0.0.0/8        # blocks entire /8 range
+--block-ip 192.168.1.5       # still works — treated as /32
+```
+
+- **New class**: `CidrBlock.java` — stores network address + mask, implements `matches(ip)`
+- **Changed**: `RuleManager.java` replaced `Set<Integer>` with `List<CidrBlock>`
+- **Backward-compatible**: plain IPs are internally treated as `/32` blocks
+
+### Feature 4 — Real-Time Bandwidth Tracking per App
+
+The engine now tracks **how many bytes were forwarded per application type** across all FP threads.
+
+- **New class**: `BandwidthMonitor.java` — lock-free using `ConcurrentHashMap<AppType, AtomicLong>`
+- **Output**: New `BANDWIDTH BY APPLICATION` report section printed after every run
+
+```
+╔══════════════════════════════════════════════════════════════╗
+║                  BANDWIDTH BY APPLICATION                     ║
+╠══════════════════════════════════════════════════════════════╣
+║ YouTube              2.41 MB  60.3% ############         ║
+║ Netflix            895.00 KB  21.8% ####                  ║
+║ DNS                 300.00 B   0.1%                        ║
+╚══════════════════════════════════════════════════════════════╝
+```
+
+### Feature 5 — Flow Timeline Export (CSV / JSON)
+
+After processing, the engine can export the complete connection table to a file for offline analysis, forensics, or SIEM ingestion.
+
+**CSV columns**: `timestamp, src_ip, dst_ip, src_port, dst_port, protocol, app, sni, ja3_hash, ja3_client, bytes_in, bytes_out, packets_in, packets_out, action`
+
+```bash
+--export-csv /path/to/flows.csv
+--export-json /path/to/flows.json
+```
+
+Sample output:
+
+```csv
+timestamp,src_ip,dst_ip,src_port,dst_port,protocol,app,sni,ja3_hash,...,action
+2026-02-25T11:15:58Z,192.168.1.100,8.8.8.8,51251,53,UDP,DNS,api.twitter.com,,,BLOCKED
+2026-02-25T11:15:58Z,192.168.1.100,142.250.185.206,54552,443,TCP,Google,...,e530b615...,ALLOWED
+```
+
+### Feature 6 — IPv6 Support
+
+The parser now handles **IPv6 (EtherType `0x86DD`)** in addition to IPv4:
+
+- Parses the 40-byte fixed IPv6 header (Next Header, Hop Limit, 128-bit src/dst addresses)
+- TCP and UDP over IPv6 fully supported
+- IPv6 addresses formatted as colon-separated hex groups
+- `DPIStats.ipv6Packets` counter added; shown in processing report
+- `ParsedPacket.isIpv6` flag available for downstream use
+
+```
+║ IPv6 Packets:                    42                          ║
+```
+
+> **Note**: IPv6 CIDR blocking (128-bit arithmetic) is out of scope for this version. IPv6 flows are inspected and classified normally.
 
 ---
 
-## 5. The Journey of a Packet (Simple Version)
-
-Let's trace a single packet through `main_working.cpp`:
-
-### Step 1: Read PCAP File
-
-```cpp
-PcapReader reader;
-reader.open("capture.pcap");
-```
-
-**What happens:**
-1. Open the file in binary mode
-2. Read the 24-byte global header (magic number, version, etc.)
-3. Verify it's a valid PCAP file
-
-**PCAP File Format:**
-```
-┌────────────────────────────┐
-│ Global Header (24 bytes)   │  ← Read once at start
-├────────────────────────────┤
-│ Packet Header (16 bytes)   │  ← Timestamp, length
-│ Packet Data (variable)     │  ← Actual network bytes
-├────────────────────────────┤
-│ Packet Header (16 bytes)   │
-│ Packet Data (variable)     │
-├────────────────────────────┤
-│ ... more packets ...       │
-└────────────────────────────┘
-```
-
-### Step 2: Read Each Packet
-
-```cpp
-while (reader.readNextPacket(raw)) {
-    // raw.data contains the packet bytes
-    // raw.header contains timestamp and length
-}
-```
-
-**What happens:**
-1. Read 16-byte packet header
-2. Read N bytes of packet data (N = header.incl_len)
-3. Return false when no more packets
-
-### Step 3: Parse Protocol Headers
-
-```cpp
-PacketParser::parse(raw, parsed);
-```
-
-**What happens (in packet_parser.cpp):**
+## 5. File Structure
 
 ```
-raw.data bytes:
-[0-13]   Ethernet Header
-[14-33]  IP Header  
-[34-53]  TCP Header
-[54+]    Payload
-
-After parsing:
-parsed.src_mac  = "00:11:22:33:44:55"
-parsed.dest_mac = "aa:bb:cc:dd:ee:ff"
-parsed.src_ip   = "192.168.1.100"
-parsed.dest_ip  = "172.217.14.206"
-parsed.src_port = 54321
-parsed.dest_port = 443
-parsed.protocol = 6 (TCP)
-parsed.has_tcp  = true
-```
-
-**Parsing the Ethernet Header (14 bytes):**
-```
-Bytes 0-5:   Destination MAC
-Bytes 6-11:  Source MAC
-Bytes 12-13: EtherType (0x0800 = IPv4)
-```
-
-**Parsing the IP Header (20+ bytes):**
-```
-Byte 0:      Version (4 bits) + Header Length (4 bits)
-Byte 8:      TTL (Time To Live)
-Byte 9:      Protocol (6=TCP, 17=UDP)
-Bytes 12-15: Source IP
-Bytes 16-19: Destination IP
-```
-
-**Parsing the TCP Header (20+ bytes):**
-```
-Bytes 0-1:   Source Port
-Bytes 2-3:   Destination Port
-Bytes 4-7:   Sequence Number
-Bytes 8-11:  Acknowledgment Number
-Byte 12:     Data Offset (header length)
-Byte 13:     Flags (SYN, ACK, FIN, etc.)
-```
-
-### Step 4: Create Five-Tuple and Look Up Flow
-
-```cpp
-FiveTuple tuple;
-tuple.src_ip = parseIP(parsed.src_ip);
-tuple.dst_ip = parseIP(parsed.dest_ip);
-tuple.src_port = parsed.src_port;
-tuple.dst_port = parsed.dest_port;
-tuple.protocol = parsed.protocol;
-
-Flow& flow = flows[tuple];  // Get or create
-```
-
-**What happens:**
-- The flow table is a hash map: `FiveTuple → Flow`
-- If this 5-tuple exists, we get the existing flow
-- If not, a new flow is created
-- All packets with the same 5-tuple share the same flow
-
-### Step 5: Extract SNI (Deep Packet Inspection)
-
-```cpp
-// For HTTPS traffic (port 443)
-if (pkt.tuple.dst_port == 443 && pkt.payload_length > 5) {
-    auto sni = SNIExtractor::extract(payload, payload_length);
-    if (sni) {
-        flow.sni = *sni;                    // "www.youtube.com"
-        flow.app_type = sniToAppType(*sni); // AppType::YOUTUBE
-    }
-}
-```
-
-**What happens (in sni_extractor.cpp):**
-
-1. **Check if it's a TLS Client Hello:**
-   ```
-   Byte 0: Content Type = 0x16 (Handshake) ✓
-   Byte 5: Handshake Type = 0x01 (Client Hello) ✓
-   ```
-
-2. **Navigate to Extensions:**
-   ```
-   Skip: Version, Random, Session ID, Cipher Suites, Compression
-   ```
-
-3. **Find SNI Extension (type 0x0000):**
-   ```
-   Extension Type: 0x0000 (SNI)
-   Extension Length: N
-   SNI List Length: M
-   SNI Type: 0x00 (hostname)
-   SNI Length: L
-   SNI Value: "www.youtube.com"  ← FOUND!
-   ```
-
-4. **Map SNI to App Type:**
-   ```cpp
-   // In types.cpp
-   if (sni.find("youtube") != std::string::npos) {
-       return AppType::YOUTUBE;
-   }
-   ```
-
-### Step 6: Check Blocking Rules
-
-```cpp
-if (rules.isBlocked(tuple.src_ip, flow.app_type, flow.sni)) {
-    flow.blocked = true;
-}
-```
-
-**What happens:**
-```cpp
-// Check IP blacklist
-if (blocked_ips.count(src_ip)) return true;
-
-// Check app blacklist
-if (blocked_apps.count(app)) return true;
-
-// Check domain blacklist (substring match)
-for (const auto& dom : blocked_domains) {
-    if (sni.find(dom) != std::string::npos) return true;
-}
-
-return false;
-```
-
-### Step 7: Forward or Drop
-
-```cpp
-if (flow.blocked) {
-    dropped++;
-    // Don't write to output
-} else {
-    forwarded++;
-    // Write packet to output file
-    output.write(packet_header);
-    output.write(packet_data);
-}
-```
-
-### Step 8: Generate Report
-
-After processing all packets:
-```cpp
-// Count apps
-for (const auto& [tuple, flow] : flows) {
-    app_stats[flow.app_type]++;
-}
-
-// Print report
-"YouTube: 150 packets (15%)"
-"Facebook: 80 packets (8%)"
-...
+Packet_analyzer/
+├── pom.xml                              ← Maven build (Java 17)
+├── generate_test_pcap.py                ← Python script: generates realistic test PCAPs
+├── test_dpi.pcap                        ← Generated test capture (Chrome/Firefox/curl/ECH flows)
+├── tls13-rfc8446.pcap                   ← Real Wireshark TLS 1.3 sample capture
+└── src/main/java/com/packetanalyzer/
+    │
+    ├── types/                           ← Core data types
+    │   ├── AppType.java                 # Enum: 23 app categories (+ ENCRYPTED_SNI)
+    │   ├── ConnectionState.java         # Enum: NEW, ESTABLISHED, CLASSIFIED, BLOCKED, CLOSED
+    │   ├── PacketAction.java            # Enum: FORWARD, DROP, INSPECT, LOG_ONLY
+    │   ├── FiveTuple.java               # Flow key with consistent hashing
+    │   ├── Connection.java              # Per-flow state (SNI, ja3Hash, ja3Client, counters)
+    │   ├── PacketJob.java               # Self-contained inter-thread packet container
+    │   └── DPIStats.java                # Global AtomicLong counters (+ ipv6Packets)
+    │
+    ├── pcap/                            ← PCAP file I/O (no 3rd-party lib)
+    │   ├── PcapGlobalHeader.java        # 24-byte file header struct
+    │   ├── PcapPacketHeader.java        # 16-byte per-packet record header
+    │   ├── RawPacket.java               # Header + raw byte array
+    │   └── PcapReader.java              # Binary reader with endianness detection
+    │
+    ├── parser/                          ← Protocol header parsing
+    │   ├── ParsedPacket.java            # Layer breakdown (+ isIpv6 flag)
+    │   └── PacketParser.java            # Ethernet → IPv4/IPv6 → TCP/UDP dissector
+    │
+    ├── extractor/                       ← Deep payload inspection
+    │   ├── SNIExtractor.java            # TLS Client Hello binary parser
+    │   ├── ECHDetector.java             # [NEW] TLS 1.3 ECH extension (0xfe0d) detector
+    │   ├── JA3Fingerprinter.java        # [NEW] JA3 hash computation (MD5 of handshake params)
+    │   ├── JA3Database.java             # [NEW] 30+ known JA3 fingerprints (browsers + malware)
+    │   ├── HTTPHostExtractor.java       # HTTP "Host:" header scanner
+    │   ├── DNSExtractor.java            # DNS label-encoded domain parser
+    │   └── QUICSNIExtractor.java        # QUIC initial packet scanner
+    │
+    ├── connection/                      ← Flow tracking
+    │   ├── ConnectionTracker.java       # Per-FP hash map with eviction & cleanup
+    │   └── GlobalConnectionTable.java   # Aggregated stats + ReadWriteLock reporting
+    │
+    ├── rules/                           ← Filtering rules
+    │   ├── CidrBlock.java               # [NEW] CIDR subnet record with matches(ip)
+    │   └── RuleManager.java             # Thread-safe IP(CIDR)/app/domain/port blocking
+    │
+    ├── export/                          ← Flow export (NEW package)
+    │   └── FlowExporter.java            # [NEW] CSV + JSON flow export (15 fields per row)
+    │
+    ├── engine/                          ← Multi-threaded pipeline
+    │   ├── BandwidthMonitor.java        # [NEW] Lock-free per-AppType byte counter
+    │   ├── ThreadSafeQueue.java         # Bounded blocking queue (poison-pill shutdown)
+    │   ├── LoadBalancer.java            # Single LB thread: hash-routes to FP queues
+    │   ├── LBManager.java               # Creates/manages N LB threads
+    │   ├── FastPathProcessor.java       # DPI worker: ECH/JA3/SNI + rules + bandwidth
+    │   ├── FPManager.java               # Creates/manages N FP threads + reports
+    │   └── DPIEngine.java               # Top-level orchestrator: wires everything
+    │
+    └── main/                            ← Entry points
+        ├── Main.java                    # Simple packet viewer
+        ├── MainSimple.java              # SNI/HTTP/DNS extraction demo
+        ├── MainWorking.java             # Full single-threaded DPI + blocking + report
+        └── MainDPI.java                 # Full multi-threaded DPI CLI (all flags)
 ```
 
 ---
 
-## 6. The Journey of a Packet (Multi-threaded Version)
+## 6. The Journey of a Packet
 
-The multi-threaded version (`dpi_mt.cpp`) adds **parallelism** for high performance:
+### Single-threaded mode (`MainWorking`)
 
-### Architecture Overview
+```
+Read PCAP
+    │
+    ▼
+PacketParser.parse(raw, parsed)
+    │  • Ethernet header (MACs, EtherType)
+    │  • IPv4 or IPv6 header (src/dst IPs, protocol, TTL/HopLimit)
+    │  • TCP/UDP header (ports, flags, seq/ack)
+    ▼
+Build FiveTuple → look up flow table
+    │
+    ▼
+Payload inspection (first packet of each flow)
+    │  Port 443 → ECHDetector        (check for ECH first)
+    │           → JA3Fingerprinter   (compute TLS fingerprint)
+    │           → SNIExtractor       (extract domain if not ECH)
+    │  Port 80  → HTTPHostExtractor  (Host: header)
+    │  Port 53  → DNSExtractor       (label-encoded name)
+    ▼
+AppType.fromSni(sni) → classify flow
+    │  "youtube.com" → AppType.YOUTUBE
+    │  ECH present   → AppType.ENCRYPTED_SNI
+    ▼
+RuleManager.shouldBlock(srcIp, dstPort, appType, sni)
+    │  Match → DROP  (don't write to output)
+    │  No match → FORWARD (write original bytes to output PCAP)
+    ▼
+BandwidthMonitor.record(appType, bytes)   ← Feature 4
+    │
+    ▼
+Generate report + export flows (CSV/JSON) ← Feature 5
+```
+
+---
+
+## 7. Multi-threaded Pipeline
+
+### Architecture
 
 ```
                     ┌─────────────────┐
-                    │  Reader Thread  │
-                    │  (reads PCAP)   │
+                    │  Reader Thread  │  (reads PCAP, parses headers)
                     └────────┬────────┘
-                             │
-              ┌──────────────┴──────────────┐
-              │      hash(5-tuple) % 2      │
-              ▼                             ▼
-    ┌─────────────────┐           ┌─────────────────┐
-    │  LB0 Thread     │           │  LB1 Thread     │
-    │  (Load Balancer)│           │  (Load Balancer)│
-    └────────┬────────┘           └────────┬────────┘
-             │                             │
-      ┌──────┴──────┐               ┌──────┴──────┐
-      │hash % 2     │               │hash % 2     │
-      ▼             ▼               ▼             ▼
-┌──────────┐ ┌──────────┐   ┌──────────┐ ┌──────────┐
-│FP0 Thread│ │FP1 Thread│   │FP2 Thread│ │FP3 Thread│
-│(Fast Path)│ │(Fast Path)│   │(Fast Path)│ │(Fast Path)│
-└─────┬────┘ └─────┬────┘   └─────┬────┘ └─────┬────┘
-      │            │              │            │
-      └────────────┴──────────────┴────────────┘
-                          │
-                          ▼
-              ┌───────────────────────┐
-              │   Output Queue        │
-              └───────────┬───────────┘
-                          │
-                          ▼
-              ┌───────────────────────┐
-              │  Output Writer Thread │
-              │  (writes to PCAP)     │
-              └───────────────────────┘
+                             │ hash(5-tuple) % num_lbs
+               ┌─────────────┴─────────────┐
+               ▼                           ▼
+     ┌─────────────────┐         ┌─────────────────┐
+     │   LB Thread 0   │         │   LB Thread 1   │
+     └────────┬────────┘         └────────┬────────┘
+              │ hash % fps_per_lb          │ hash % fps_per_lb
+        ┌─────┴─────┐               ┌─────┴─────┐
+        ▼           ▼               ▼           ▼
+   ┌────────┐  ┌────────┐     ┌────────┐  ┌────────┐
+   │  FP 0  │  │  FP 1  │     │  FP 2  │  │  FP 3  │
+   │ECH/JA3 │  │ECH/JA3 │     │ECH/JA3 │  │ECH/JA3 │
+   │SNI/DNS │  │SNI/DNS │     │SNI/DNS │  │SNI/DNS │
+   │ Rules  │  │ Rules  │     │ Rules  │  │ Rules  │
+   │  BW ↗  │  │  BW ↗  │     │  BW ↗  │  │  BW ↗  │
+   └────┬───┘  └────┬───┘     └────┬───┘  └────┬───┘
+        └──────┬────┘         └────┴────────────┘
+               │  (FORWARD only)
+               ▼
+       ┌──────────────┐
+       │ Output Queue │
+       └──────┬───────┘
+              ▼
+     ┌─────────────────┐
+     │  Writer Thread  │  (writes filtered PCAP)
+     └─────────────────┘
+              ↓ after all threads stop
+     FlowExporter (CSV / JSON)   ← Feature 5
+     BandwidthMonitor report     ← Feature 4
 ```
 
-### Why This Design?
+### Why consistent hashing?
 
-1. **Load Balancers (LBs):** Distribute work across FPs
-2. **Fast Paths (FPs):** Do the actual DPI processing
-3. **Consistent Hashing:** Same 5-tuple always goes to same FP
-
-**Why consistent hashing matters:**
-```
-Connection: 192.168.1.100:54321 → 142.250.185.206:443
-
-Packet 1 (SYN):         hash → FP2
-Packet 2 (SYN-ACK):     hash → FP2  (same FP!)
-Packet 3 (Client Hello): hash → FP2  (same FP!)
-Packet 4 (Data):        hash → FP2  (same FP!)
-
-All packets of this connection go to FP2.
-FP2 can track the flow state correctly.
-```
-
-### Detailed Flow
-
-#### Step 1: Reader Thread
-
-```cpp
-// Main thread reads PCAP
-while (reader.readNextPacket(raw)) {
-    Packet pkt = createPacket(raw);
-    
-    // Hash to select Load Balancer
-    size_t lb_idx = hash(pkt.tuple) % num_lbs;
-    
-    // Push to LB's queue
-    lbs_[lb_idx]->queue().push(pkt);
-}
-```
-
-#### Step 2: Load Balancer Thread
-
-```cpp
-void LoadBalancer::run() {
-    while (running_) {
-        // Pop from my input queue
-        auto pkt = input_queue_.pop();
-        
-        // Hash to select Fast Path
-        size_t fp_idx = hash(pkt.tuple) % num_fps_;
-        
-        // Push to FP's queue
-        fps_[fp_idx]->queue().push(pkt);
-    }
-}
-```
-
-#### Step 3: Fast Path Thread
-
-```cpp
-void FastPath::run() {
-    while (running_) {
-        // Pop from my input queue
-        auto pkt = input_queue_.pop();
-        
-        // Look up flow (each FP has its own flow table)
-        Flow& flow = flows_[pkt.tuple];
-        
-        // Classify (SNI extraction)
-        classifyFlow(pkt, flow);
-        
-        // Check rules
-        if (rules_->isBlocked(pkt.tuple.src_ip, flow.app_type, flow.sni)) {
-            stats_->dropped++;
-        } else {
-            // Forward: push to output queue
-            output_queue_->push(pkt);
-        }
-    }
-}
-```
-
-#### Step 4: Output Writer Thread
-
-```cpp
-void outputThread() {
-    while (running_ || output_queue_.size() > 0) {
-        auto pkt = output_queue_.pop();
-        
-        // Write to output file
-        output_file.write(packet_header);
-        output_file.write(pkt.data);
-    }
-}
-```
-
-### Thread-Safe Queue
-
-The magic that makes multi-threading work:
-
-```cpp
-template<typename T>
-class TSQueue {
-    std::queue<T> queue_;
-    std::mutex mutex_;
-    std::condition_variable not_empty_;
-    std::condition_variable not_full_;
-    
-    void push(T item) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        queue_.push(item);
-        not_empty_.notify_one();  // Wake up waiting consumer
-    }
-    
-    T pop() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        not_empty_.wait(lock, [&]{ return !queue_.empty(); });
-        T item = queue_.front();
-        queue_.pop();
-        return item;
-    }
-};
-```
-
-**How it works:**
-- `push()`: Producer adds item, signals waiting consumers
-- `pop()`: Consumer waits until item available, then takes it
-- `mutex`: Only one thread can access at a time
-- `condition_variable`: Efficient waiting (no busy-loop)
+The same five-tuple always hashes to the same FP thread. This means each FP owns its connections **exclusively** — no shared flow table, no locks on connection data. A connection's SYN, Client Hello, and data packets all land on the same FP, so SNI/JA3 extracted from packet 3 is stored in the same flow entry that packet 1 created.
 
 ---
 
-## 7. Deep Dive: Each Component
+## 8. Deep Dive: Each Component
 
-### pcap_reader.h / pcap_reader.cpp
+### `PacketParser` (updated)
 
-**Purpose:** Read network captures saved by Wireshark
+Now handles both **IPv4** (EtherType `0x0800`) and **IPv6** (EtherType `0x86DD`). The IPv6 branch reads the fixed 40-byte header, extracts next-header (protocol), hop limit (TTL equivalent), and 128-bit src/dst addresses via `ipv6ToString()`.
 
-**Key structures:**
-```cpp
-struct PcapGlobalHeader {
-    uint32_t magic_number;   // 0xa1b2c3d4 identifies PCAP
-    uint16_t version_major;  // Usually 2
-    uint16_t version_minor;  // Usually 4
-    uint32_t snaplen;        // Max packet size captured
-    uint32_t network;        // 1 = Ethernet
-};
+### `ECHDetector` (new)
 
-struct PcapPacketHeader {
-    uint32_t ts_sec;         // Timestamp (seconds)
-    uint32_t ts_usec;        // Timestamp (microseconds)
-    uint32_t incl_len;       // Bytes saved in file
-    uint32_t orig_len;       // Original packet size
-};
+Walks the ClientHello extension list looking for type `0xfe0d`. If found, `FastPathProcessor` immediately classifies the flow as `ENCRYPTED_SNI` without attempting SNI extraction (the domain is intentionally hidden).
+
+### `JA3Fingerprinter` (new)
+
+Parses the TLS ClientHello to compute a JA3 fingerprint:
+
+```
+JA3 = MD5( TLSVersion, Ciphers, Extensions, EllipticCurves, PointFormats )
 ```
 
-**Key functions:**
-- `open(filename)`: Open PCAP, validate header
-- `readNextPacket(raw)`: Read next packet into buffer
-- `close()`: Clean up
+- GREASE values (RFC 8701) are filtered out before hashing
+- Result is a 32-character lowercase MD5 hex string
+- Stored as `connection.ja3Hash` / `connection.ja3Client`
 
-### packet_parser.h / packet_parser.cpp
+### `JA3Database` (new)
 
-**Purpose:** Extract protocol fields from raw bytes
+Static lookup map of 30+ known fingerprints covering:
 
-**Key function:**
-```cpp
-bool PacketParser::parse(const RawPacket& raw, ParsedPacket& parsed) {
-    parseEthernet(...);  // Extract MACs, EtherType
-    parseIPv4(...);      // Extract IPs, protocol, TTL
-    parseTCP(...);       // Extract ports, flags, seq numbers
-    // OR
-    parseUDP(...);       // Extract ports
-}
-```
+- **Browsers**: Chrome, Firefox, Safari, Edge, Opera
+- **CLI tools**: curl, wget, Python requests, Go net/http
+- **Mobile SDKs**: Android OkHttp, iOS NSURLSession
+- **Malware**: Cobalt Strike, Trickbot, Dridex, Emotet, Mirai
 
-**Important concepts:**
+### `CidrBlock` (new)
 
-*Network Byte Order:* Network protocols use big-endian (most significant byte first). Your computer might use little-endian. We use `ntohs()` and `ntohl()` to convert:
-```cpp
-// ntohs = Network TO Host Short (16-bit)
-uint16_t port = ntohs(*(uint16_t*)(data + offset));
+Immutable record with `networkAddress` and `mask` (in engine's little-endian layout). `matches(ip)` performs `(ip & mask) == networkAddress`. Parsed from strings like `"10.0.0.0/8"` or `"192.168.1.5"` (auto-appended `/32`).
 
-// ntohl = Network TO Host Long (32-bit)
-uint32_t seq = ntohl(*(uint32_t*)(data + offset));
-```
+### `BandwidthMonitor` (new)
 
-### sni_extractor.h / sni_extractor.cpp
+Lock-free byte counter using `ConcurrentHashMap<AppType, AtomicLong>`. Called from multiple FP threads simultaneously without synchronization. `getSummary()` returns a snapshot sorted by bytes descending with auto-formatted sizes (B / KB / MB / GB).
 
-**Purpose:** Extract domain names from TLS and HTTP
+### `FlowExporter` (new)
 
-**For TLS (HTTPS):**
-```cpp
-std::optional<std::string> SNIExtractor::extract(
-    const uint8_t* payload, 
-    size_t length
-) {
-    // 1. Verify TLS record header
-    // 2. Verify Client Hello handshake
-    // 3. Skip to extensions
-    // 4. Find SNI extension (type 0x0000)
-    // 5. Extract hostname string
-}
-```
+Static utility with `exportCsv()` and `exportJson()` methods. Writes 15 fields per flow including timestamp, 5-tuple, app classification, SNI, JA3 hash, byte/packet counters, and BLOCKED/ALLOWED verdict. No external libraries.
 
-**For HTTP:**
-```cpp
-std::optional<std::string> HTTPHostExtractor::extract(
-    const uint8_t* payload,
-    size_t length
-) {
-    // 1. Verify HTTP request (GET, POST, etc.)
-    // 2. Search for "Host: " header
-    // 3. Extract value until newline
-}
-```
+### `RuleManager` (updated)
 
-### types.h / types.cpp
+Replaced `Set<Integer> blockedIps` with `List<CidrBlock> blockedCidrs`. The `isIpBlocked(ip)` method now iterates the CIDR list performing subnet matches. All other rule sets (app, domain, port) are unchanged.
 
-**Purpose:** Define data structures used throughout
+### `SNIExtractor`
 
-**FiveTuple:**
-```cpp
-struct FiveTuple {
-    uint32_t src_ip;
-    uint32_t dst_ip;
-    uint16_t src_port;
-    uint16_t dst_port;
-    uint8_t  protocol;
-    
-    bool operator==(const FiveTuple& other) const;
-};
-```
-
-**AppType:**
-```cpp
-enum class AppType {
-    UNKNOWN,
-    HTTP,
-    HTTPS,
-    DNS,
-    GOOGLE,
-    YOUTUBE,
-    FACEBOOK,
-    // ... more apps
-};
-```
-
-**sniToAppType function:**
-```cpp
-AppType sniToAppType(const std::string& sni) {
-    if (sni.find("youtube") != std::string::npos) 
-        return AppType::YOUTUBE;
-    if (sni.find("facebook") != std::string::npos) 
-        return AppType::FACEBOOK;
-    // ... more patterns
-}
-```
+Parses the binary TLS handshake to find extension type `0x0000` (SNI). Exposes `isTLSClientHello()` and `readUint16()` as package-visible helpers used by `ECHDetector` and `JA3Fingerprinter`.
 
 ---
 
-## 8. How SNI Extraction Works
-
-### The TLS Handshake
-
-When you visit `https://www.youtube.com`:
+## 9. How SNI Extraction Works
 
 ```
-┌──────────┐                              ┌──────────┐
-│  Browser │                              │  Server  │
-└────┬─────┘                              └────┬─────┘
-     │                                         │
-     │ ──── Client Hello ─────────────────────►│
-     │      (includes SNI: www.youtube.com)    │
-     │                                         │
-     │ ◄─── Server Hello ───────────────────── │
-     │      (includes certificate)             │
-     │                                         │
-     │ ──── Key Exchange ─────────────────────►│
-     │                                         │
-     │ ◄═══ Encrypted Data ══════════════════► │
-     │      (from here on, everything is       │
-     │       encrypted - we can't see it)      │
-```
+TLS Client Hello bytes:
 
-**We can only extract SNI from the Client Hello!**
-
-### TLS Client Hello Structure
-
-```
-Byte 0:     Content Type = 0x16 (Handshake)
-Bytes 1-2:  Version = 0x0301 (TLS 1.0)
-Bytes 3-4:  Record Length
-
--- Handshake Layer --
-Byte 5:     Handshake Type = 0x01 (Client Hello)
-Bytes 6-8:  Handshake Length
-
--- Client Hello Body --
-Bytes 9-10:  Client Version
+Byte 0:     0x16  (Content Type = Handshake)
+Bytes 1-2:  0x0303 (TLS version)
+Bytes 3-4:  Record length
+Byte 5:     0x01  (Handshake Type = Client Hello)
+Bytes 6-8:  Handshake length
+Bytes 9-10: Client version
 Bytes 11-42: Random (32 bytes)
-Byte 43:     Session ID Length (N)
-Bytes 44 to 44+N: Session ID
-... Cipher Suites ...
-... Compression Methods ...
-
--- Extensions --
-Bytes X-X+1: Extensions Length
-For each extension:
-    Bytes: Extension Type (2)
-    Bytes: Extension Length (2)
-    Bytes: Extension Data
-
--- SNI Extension (Type 0x0000) --
-Extension Type: 0x0000
-Extension Length: L
-  SNI List Length: M
-  SNI Type: 0x00 (hostname)
-  SNI Length: K
-  SNI Value: "www.youtube.com" ← THE GOAL!
+Byte 43:    Session ID length (N)
+... session ID (N bytes) ...
+... cipher suites (2 + M bytes) ... ← JA3 reads cipher suites HERE
+... compression (1 + K bytes) ...
+Bytes X-X+1: Extensions total length
+  For each extension:
+    [type: 2 bytes][len: 2 bytes][data: len bytes]
+  ECH extension (type = 0xfe0d):  ← ECHDetector checks HERE
+    [encrypted ClientHello inner]
+  SNI extension (type = 0x0000):  ← SNIExtractor reads HERE
+    [list_len: 2][sni_type: 1][sni_len: 2][hostname: sni_len bytes]
+  Supported Groups (type = 0x000a): ← JA3 reads elliptic curves HERE
+  EC Point Formats (type = 0x000b): ← JA3 reads point formats HERE
 ```
 
-### Our Extraction Code (Simplified)
+```java
+// Detection order in FastPathProcessor.tryExtractSNI():
 
-```cpp
-std::optional<std::string> SNIExtractor::extract(
-    const uint8_t* payload, size_t length
-) {
-    // Check TLS record header
-    if (payload[0] != 0x16) return std::nullopt;  // Not handshake
-    if (payload[5] != 0x01) return std::nullopt;  // Not Client Hello
-    
-    size_t offset = 43;  // Skip to session ID
-    
-    // Skip Session ID
-    uint8_t session_len = payload[offset];
-    offset += 1 + session_len;
-    
-    // Skip Cipher Suites
-    uint16_t cipher_len = readUint16BE(payload + offset);
-    offset += 2 + cipher_len;
-    
-    // Skip Compression Methods
-    uint8_t comp_len = payload[offset];
-    offset += 1 + comp_len;
-    
-    // Read Extensions Length
-    uint16_t ext_len = readUint16BE(payload + offset);
-    offset += 2;
-    
-    // Search for SNI extension
-    size_t ext_end = offset + ext_len;
-    while (offset + 4 <= ext_end) {
-        uint16_t ext_type = readUint16BE(payload + offset);
-        uint16_t ext_data_len = readUint16BE(payload + offset + 2);
-        offset += 4;
-        
-        if (ext_type == 0x0000) {  // SNI!
-            // Parse SNI structure
-            uint16_t sni_len = readUint16BE(payload + offset + 3);
-            return std::string(
-                (char*)(payload + offset + 5), 
-                sni_len
-            );
-        }
-        
-        offset += ext_data_len;
-    }
-    
-    return std::nullopt;  // SNI not found
+// Step 1: Compute JA3 fingerprint (on every ClientHello)
+JA3Fingerprinter.JA3Result ja3 = JA3Fingerprinter.compute(payload, offset, len);
+
+// Step 2: Check for ECH — if present, SNI is hidden
+if (ECHDetector.detect(payload, offset, len)) {
+    classify(conn, AppType.ENCRYPTED_SNI, "");
+    return;
+}
+
+// Step 3: Extract standard SNI
+Optional<String> sni = SNIExtractor.extract(payload, offset, len);
+if (sni.isPresent()) {
+    classify(conn, AppType.fromSni(sni.get()), sni.get());
 }
 ```
 
 ---
 
-## 9. How Blocking Works
+## 10. How Blocking Works
 
-### Rule Types
+```java
+// RuleManager.shouldBlock() checks in priority order:
+// 1. IP/CIDR  →  2. Port  →  3. App  →  4. Domain
 
-| Rule Type | Example | What it Blocks |
-|-----------|---------|----------------|
-| IP | `192.168.1.50` | All traffic from this source |
-| App | `YouTube` | All YouTube connections |
-| Domain | `tiktok` | Any SNI containing "tiktok" |
+Optional<BlockReason> reason = ruleManager.shouldBlock(
+    srcIp,   // uint32 packed int — checked against List<CidrBlock>
+    dstPort,
+    appType, // detected AppType enum (can be ENCRYPTED_SNI)
+    sni      // domain string (may be empty)
+);
 
-### The Blocking Flow
-
-```
-Packet arrives
-      │
-      ▼
-┌─────────────────────────────────┐
-│ Is source IP in blocked list?  │──Yes──► DROP
-└───────────────┬─────────────────┘
-                │No
-                ▼
-┌─────────────────────────────────┐
-│ Is app type in blocked list?   │──Yes──► DROP
-└───────────────┬─────────────────┘
-                │No
-                ▼
-┌─────────────────────────────────┐
-│ Does SNI match blocked domain? │──Yes──► DROP
-└───────────────┬─────────────────┘
-                │No
-                ▼
-            FORWARD
+if (reason.isPresent()) {
+    // connection.state = BLOCKED
+    // action = PacketAction.DROP
+    // all future packets of this flow are fast-path dropped
+}
 ```
 
-### Flow-Based Blocking
-
-**Important:** We block at the *flow* level, not packet level.
+### CIDR Subnet Matching
 
 ```
-Connection to YouTube:
-  Packet 1 (SYN)           → No SNI yet, FORWARD
-  Packet 2 (SYN-ACK)       → No SNI yet, FORWARD  
-  Packet 3 (ACK)           → No SNI yet, FORWARD
-  Packet 4 (Client Hello)  → SNI: www.youtube.com
-                           → App: YOUTUBE (blocked!)
-                           → Mark flow as BLOCKED
-                           → DROP this packet
-  Packet 5 (Data)          → Flow is BLOCKED → DROP
-  Packet 6 (Data)          → Flow is BLOCKED → DROP
-  ...all subsequent packets → DROP
+Rule: 192.168.1.0/24   mask: 0xFFFFFF00
+
+192.168.1.100  → 192.168.1.100 & 0xFFFFFF00 = 192.168.1.0  ✓ BLOCKED
+192.168.1.50   → 192.168.1.50  & 0xFFFFFF00 = 192.168.1.0  ✓ BLOCKED
+10.0.0.1       → 10.0.0.1      & 0xFFFFFF00 = 10.0.0.0     ✗ allowed
 ```
 
-**Why this approach?**
-- We can't identify the app until we see the Client Hello
-- Once identified, we block all future packets of that flow
-- The connection will fail/timeout on the client
+### Wildcard domain matching
+
+`*.example.com` matches any subdomain of `example.com`, as well as `example.com` itself:
+
+```
+"www.facebook.com"     matches "*.facebook.com" → BLOCKED
+    "facebook.com"     matches "*.facebook.com" → BLOCKED
+"notfacebook.com"                               → allowed
+```
 
 ---
 
-## 10. Building and Running
+## 11. Building and Running
 
 ### Prerequisites
 
-- **macOS/Linux** with C++17 compiler
-- **g++** or **clang++**
-- No external libraries needed!
+- **Java 17+** — verify with `java -version`
+- **Maven 3.6+** — verify with `mvn -version`
 
-### Build Commands
+### Compile
 
-**Simple Version:**
 ```bash
-g++ -std=c++17 -O2 -I include -o dpi_simple \
-    src/main_working.cpp \
-    src/pcap_reader.cpp \
-    src/packet_parser.cpp \
-    src/sni_extractor.cpp \
-    src/types.cpp
+mvn compile
 ```
 
-**Multi-threaded Version:**
-```bash
-g++ -std=c++17 -pthread -O2 -I include -o dpi_engine \
-    src/dpi_mt.cpp \
-    src/pcap_reader.cpp \
-    src/packet_parser.cpp \
-    src/sni_extractor.cpp \
-    src/types.cpp
+### Command Format
+
+Every entry point follows the same argument structure:
+
+```
+<MainClass>   <input.pcap>   <output.pcap>   [optional flags...]
 ```
 
-### Running
+| Position | Value                             | Required? |
+| -------- | --------------------------------- | --------- |
+| 1        | Input PCAP file                   | Yes       |
+| 2        | Output PCAP file (filtered)       | Yes       |
+| 3+       | Any combination of optional flags | No        |
 
-**Basic usage:**
+**The input file is the only functionally meaningful difference between different test runs.** All optional flags (`--block-*`, `--export-csv`, `--export-json`, `--lbs`, `--fps`) are interchangeable and work with any input PCAP:
+
 ```bash
-./dpi_engine test_dpi.pcap output.pcap
+# These commands are equivalent in structure — only the input differs:
+
+# With your generated test file:
+mvn -q exec:java -Dexec.mainClass="com.packetanalyzer.main.MainDPI" \
+  "-Dexec.args=test_dpi.pcap /tmp/out.pcap --lbs 2 --fps 2 --export-json /tmp/flows.json"
+
+# With the real Wireshark TLS 1.3 sample:
+mvn -q exec:java -Dexec.mainClass="com.packetanalyzer.main.MainDPI" \
+  "-Dexec.args=tls13-rfc8446.pcap /tmp/out.pcap --lbs 2 --fps 2 --export-json /tmp/flows.json"
+
+# With your own captured traffic:
+mvn -q exec:java -Dexec.mainClass="com.packetanalyzer.main.MainDPI" \
+  "-Dexec.args=my_capture.pcap /tmp/out.pcap --lbs 2 --fps 2 --export-csv /tmp/flows.csv"
 ```
 
-**With blocking:**
+> `--export-csv` and `--export-json` are interchangeable — use either or both together on any PCAP file.
+
+Prints a detailed human-readable summary of each packet:
+
 ```bash
-./dpi_engine test_dpi.pcap output.pcap \
-    --block-app YouTube \
-    --block-app TikTok \
-    --block-ip 192.168.1.50 \
-    --block-domain facebook
+mvn exec:java -Dexec.mainClass="com.packetanalyzer.main.Main" \
+  -Dexec.args="output.pcap 10"
 ```
 
-**Configure threads (multi-threaded only):**
+### Run: SNI Demo (Single-threaded)
+
+Shows detected SNI / HTTP Host / DNS names per packet:
+
 ```bash
-./dpi_engine input.pcap output.pcap --lbs 4 --fps 4
-# Creates 4 LB threads × 4 FP threads = 16 processing threads
+mvn exec:java -Dexec.mainClass="com.packetanalyzer.main.MainSimple" \
+  -Dexec.args="test_dpi.pcap"
 ```
 
-### Creating Test Data
+### Run: Full Single-threaded DPI (`MainWorking`)
+
+```bash
+mvn exec:java -Dexec.mainClass="com.packetanalyzer.main.MainWorking" \
+  "-Dexec.args=test_dpi.pcap /tmp/out.pcap --block-app YouTube --block-domain facebook.com"
+```
+
+| Flag                   | Description                                         |
+| ---------------------- | --------------------------------------------------- |
+| `--block-ip <cidr>`    | Block IP or subnet — e.g. `10.0.0.0/8` or `1.2.3.4` |
+| `--block-app <name>`   | Block by app name — e.g. `YouTube`, `Netflix`       |
+| `--block-domain <dom>` | Block exact domain or `*.wildcard`                  |
+| `--block-port <port>`  | Block destination port                              |
+| `--export-csv <file>`  | Export all flows to CSV after processing            |
+| `--export-json <file>` | Export all flows to JSON after processing           |
+
+### Run: Full Multi-threaded DPI (`MainDPI`)
+
+```bash
+mvn exec:java -Dexec.mainClass="com.packetanalyzer.main.MainDPI" \
+  "-Dexec.args=test_dpi.pcap /tmp/out_blocked.pcap \
+   --block-app YouTube \
+   --block-ip 192.168.1.0/24 \
+   --block-domain *.facebook.com \
+   --export-csv /tmp/flows.csv \
+   --export-json /tmp/flows.json \
+   --lbs 2 \
+   --fps 2"
+```
+
+All `MainWorking` flags plus:
+
+| Flag                  | Description                                  |
+| --------------------- | -------------------------------------------- |
+| `--lbs <n>`           | Number of load-balancer threads (default: 2) |
+| `--fps <n>`           | FastPath threads per LB (default: 2)         |
+| `--rules <file>`      | Load blocking rules from a saved file        |
+| `--save-rules <file>` | Save blocking rules to file after run        |
+| `--verbose`           | Enable verbose output                        |
+
+---
+
+## 12. Understanding the Output
+
+### Full DPI Report
+
+```
+╔══════════════════════════════════════════════════════════════╗
+║                     PROCESSING REPORT                         ║
+╠══════════════════════════════════════════════════════════════╣
+║ Total Packets In:                78                          ║
+║ Total Bytes:                   8344                          ║
+║ TCP Packets:                     78                          ║
+║ UDP Packets:                      0                          ║
+║ IPv6 Packets:                     0                          ║  ← Feature 6
+╠══════════════════════════════════════════════════════════════╣
+║ Forwarded:                       78                          ║
+║ Dropped:                          0                          ║
+║ Active Connections:               37                         ║
+╠══════════════════════════════════════════════════════════════╣
+║ BLOCKING RULES                                               ║
+║   IPs:                            1   (CIDR rules)          ║
+║   Apps:                           1                         ║
+╚══════════════════════════════════════════════════════════════╝
+
+╔══════════════════════════════════════════════════════════════╗
+║                 APPLICATION CLASSIFICATION REPORT             ║
+╠══════════════════════════════════════════════════════════════╣
+║ Google                 1   2.7%                             ║
+║ YouTube                1   2.7%                             ║
+║ Encrypted SNI (ECH)    1   2.7%                             ║  ← Feature 1
+╠══════════════════════════════════════════════════════════════╣
+║                     JA3 FINGERPRINT SUMMARY                  ║  ← Feature 2
+╠══════════════════════════════════════════════════════════════╣
+║  e530b615b7b664ca520b0793078b734b Chrome (latest)           ║
+║  51c64c77e60f3980eea90869b68c58a8 curl                      ║
+╚══════════════════════════════════════════════════════════════╝
+
+╔══════════════════════════════════════════════════════════════╗
+║                  BANDWIDTH BY APPLICATION                     ║  ← Feature 4
+╠══════════════════════════════════════════════════════════════╣
+║ YouTube              2.41 MB  60.3% ############             ║
+║ DNS                   300 B   0.1%                           ║
+╚══════════════════════════════════════════════════════════════╝
+
+Output written to: /tmp/out.pcap
+[FlowExporter] CSV written: /tmp/flows.csv (37 flows)   ← Feature 5
+[FlowExporter] JSON written: /tmp/flows.json (37 flows) ← Feature 5
+```
+
+---
+
+## 13. Testing with PCAP Files
+
+### Option A: Generate a synthetic test PCAP (no setup needed)
+
+The included Python script generates a realistic test capture with **Chrome, Firefox, curl, Cobalt Strike, and ECH flows**:
 
 ```bash
 python3 generate_test_pcap.py
-# Creates test_dpi.pcap with sample traffic
 ```
 
----
+This creates `test_dpi.pcap` with:
 
-## 11. Understanding the Output
+- 6 Chrome-style TLS flows → JA3 fingerprints computed
+- 3 Firefox-style TLS flows → distinct JA3 hash
+- 2 curl TLS flows → minimal extension set
+- 1 Cobalt Strike-style flow → possible malware alert
+- 1 ECH flow → classified as `ENCRYPTED_SNI`
+- HTTP, DNS flows, and traffic from a /24-blocked subnet
 
-### Sample Output
-
-```
-╔══════════════════════════════════════════════════════════════╗
-║              DPI ENGINE v2.0 (Multi-threaded)                 ║
-╠══════════════════════════════════════════════════════════════╣
-║ Load Balancers:  2    FPs per LB:  2    Total FPs:  4        ║
-╚══════════════════════════════════════════════════════════════╝
-
-[Rules] Blocked app: YouTube
-[Rules] Blocked IP: 192.168.1.50
-
-[Reader] Processing packets...
-[Reader] Done reading 77 packets
-
-╔══════════════════════════════════════════════════════════════╗
-║                      PROCESSING REPORT                        ║
-╠══════════════════════════════════════════════════════════════╣
-║ Total Packets:                77                              ║
-║ Total Bytes:                5738                              ║
-║ TCP Packets:                  73                              ║
-║ UDP Packets:                   4                              ║
-╠══════════════════════════════════════════════════════════════╣
-║ Forwarded:                    69                              ║
-║ Dropped:                       8                              ║
-╠══════════════════════════════════════════════════════════════╣
-║ THREAD STATISTICS                                             ║
-║   LB0 dispatched:             53                              ║
-║   LB1 dispatched:             24                              ║
-║   FP0 processed:              53                              ║
-║   FP1 processed:               0                              ║
-║   FP2 processed:               0                              ║
-║   FP3 processed:              24                              ║
-╠══════════════════════════════════════════════════════════════╣
-║                   APPLICATION BREAKDOWN                       ║
-╠══════════════════════════════════════════════════════════════╣
-║ HTTPS                39  50.6% ##########                     ║
-║ Unknown              16  20.8% ####                           ║
-║ YouTube               4   5.2% # (BLOCKED)                    ║
-║ DNS                   4   5.2% #                              ║
-║ Facebook              3   3.9%                                ║
-║ ...                                                           ║
-╚══════════════════════════════════════════════════════════════╝
-
-[Detected Domains/SNIs]
-  - www.youtube.com -> YouTube
-  - www.facebook.com -> Facebook
-  - www.google.com -> Google
-  - github.com -> GitHub
-  ...
+```bash
+mvn -q exec:java -Dexec.mainClass="com.packetanalyzer.main.MainDPI" \
+  "-Dexec.args=test_dpi.pcap /tmp/out.pcap \
+   --block-ip 192.168.1.0/24 \
+   --block-app YouTube \
+   --export-csv /tmp/flows.csv \
+   --export-json /tmp/flows.json \
+   --lbs 2 --fps 2"
 ```
 
-### What Each Section Means
+### Option B: Use a real Wireshark TLS 1.3 sample
 
-| Section | Meaning |
-|---------|---------|
-| Configuration | Number of threads created |
-| Rules | Which blocking rules are active |
-| Total Packets | Packets read from input file |
-| Forwarded | Packets written to output file |
-| Dropped | Packets blocked (not written) |
-| Thread Statistics | Work distribution across threads |
-| Application Breakdown | Traffic classification results |
-| Detected SNIs | Actual domain names found |
+Download the official Wireshark test capture (real TLS 1.3 handshakes):
 
----
+```bash
+wget "https://gitlab.com/wireshark/wireshark/-/raw/master/test/captures/tls13-rfc8446.pcap" \
+  -O tls13-rfc8446.pcap
+```
 
-## 12. Extending the Project
+```bash
+mvn -q exec:java -Dexec.mainClass="com.packetanalyzer.main.MainDPI" \
+  "-Dexec.args=tls13-rfc8446.pcap /tmp/tls13_out.pcap \
+   --export-csv /tmp/tls13_flows.csv \
+   --lbs 2 --fps 2"
+```
 
-### Ideas for Improvement
+### Option C: Capture your own live traffic
 
-1. **Add More App Signatures**
-   ```cpp
-   // In types.cpp
-   if (sni.find("twitch") != std::string::npos)
-       return AppType::TWITCH;
-   ```
+```bash
+# Capture 60 seconds of your own traffic (requires sudo)
+sudo tcpdump -i wlan0 -w ~/my_traffic.pcap port 443 &
+# ... browse some websites ...
+sudo killall tcpdump
 
-2. **Add Bandwidth Throttling**
-   ```cpp
-   // Instead of DROP, delay packets
-   if (shouldThrottle(flow)) {
-       std::this_thread::sleep_for(10ms);
-   }
-   ```
+mvn -q exec:java -Dexec.mainClass="com.packetanalyzer.main.MainDPI" \
+  "-Dexec.args=$HOME/my_traffic.pcap /tmp/out.pcap --lbs 2 --fps 2 --export-json /tmp/flows.json"
+```
 
-3. **Add Live Statistics Dashboard**
-   ```cpp
-   // Separate thread printing stats every second
-   void statsThread() {
-       while (running) {
-           printStats();
-           sleep(1);
-       }
-   }
-   ```
+On real browser traffic you will see:
 
-4. **Add QUIC/HTTP3 Support**
-   - QUIC uses UDP on port 443
-   - SNI is in the Initial packet (encrypted differently)
-
-5. **Add Persistent Rules**
-   - Save rules to file
-   - Load on startup
-
----
-
-## Summary
-
-This DPI engine demonstrates:
-
-1. **Network Protocol Parsing** - Understanding packet structure
-2. **Deep Packet Inspection** - Looking inside encrypted connections
-3. **Flow Tracking** - Managing stateful connections
-4. **Multi-threaded Architecture** - Scaling with thread pools
-5. **Producer-Consumer Pattern** - Thread-safe queues
-
-The key insight is that even HTTPS traffic leaks the destination domain in the TLS handshake, allowing network operators to identify and control application usage.
-
----
-
-## Questions?
-
-If you have questions about any part of this project, the code is well-commented and follows the same flow described in this document. Start with the simple version (`main_working.cpp`) to understand the concepts, then move to the multi-threaded version (`dpi_mt.cpp`) to see how parallelism is added.
-
-Happy learning! 🚀
+- **Real JA3 hashes** with `Chrome (latest)` / `Firefox (latest)` labels
+- **ECH flows** if Chrome 117+ connects to Cloudflare or Google
+- **Bandwidth breakdown** by actual app usage
