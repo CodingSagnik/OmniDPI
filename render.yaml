@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: omnidpi
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    # Render's free tier spins down after 15 min of inactivity
+    plan: free
+    envVars:
+      - key: PORT
+        value: 8080
